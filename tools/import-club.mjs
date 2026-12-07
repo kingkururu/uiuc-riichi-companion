@@ -1,5 +1,5 @@
 // scripts/importClub.ts
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 
 // src/club/clubData.ts
 var CLUB_UMA = [45, 5, -15, -35];
@@ -42,6 +42,10 @@ function statValue(card, label) {
   }
   throw new Error(`Couldn't find "${label}" in a player card`);
 }
+function rateOf(card) {
+  const text = card.match(/<small[^>]*>\s*Rate\s*([^<]*)<\/small>/)?.[1];
+  return text ? parseNumber(htmlToText(text)) : null;
+}
 function parsePlayerList(html) {
   const players = [];
   const cardPattern = /<a\b[^>]*\bhref="\/semester\/[^/"]+\/player\/(\d+)"[^>]*>([\s\S]*?)<\/a>/g;
@@ -62,7 +66,8 @@ function parsePlayerList(html) {
       gamesPlayed: statValue(card, "Games played"),
       averagePlacement: statValue(card, "Avg. placement"),
       placementPercents: percents,
-      rank: textOfClass(card, "card-rank") ?? ""
+      rank: textOfClass(card, "card-rank") ?? "",
+      rate: rateOf(card)
     });
   }
   return players;
@@ -73,7 +78,9 @@ function parsePlayerGames(html, playerId, firstRow = 0) {
   const games = [];
   for (const [rowIndex, [, row]] of [...body.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].entries()) {
     const date = htmlToText(row.match(/<td>([\s\S]*?)<\/td>/)?.[1] ?? "");
-    const pointChange = parseNumber(textOfClass(row, "pt-value") ?? "");
+    const [pointCell, rateCell] = [...row.matchAll(/<td[^>]*class="pt-value"[^>]*>([\s\S]*?)<\/td>/g)].map(([, cell]) => htmlToText(cell));
+    const pointChange = parseNumber(pointCell ?? "");
+    const rateChange = rateCell ? parseNumber(rateCell) : null;
     const players = row.split(/<div class="match-player\b/).slice(1);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || players.length !== 4) {
       throw new Error(`Couldn't read a game row on player ${playerId}'s page: ${htmlToText(row)}`);
@@ -85,7 +92,9 @@ function parsePlayerGames(html, playerId, firstRow = 0) {
         score: parseNumber(htmlToText(player.match(/<small[^>]*>([\s\S]*?)<\/small>/)?.[1] ?? "")),
         playerId: isThisPlayer ? playerId : null,
         pointChange: isThisPlayer ? pointChange : null,
-        pageRow: isThisPlayer ? firstRow + rowIndex : null
+        pageRow: isThisPlayer ? firstRow + rowIndex : null,
+        rateChange: isThisPlayer ? rateChange : null,
+        rateAfter: null
       };
     });
     games.push({ date, seats });
@@ -114,11 +123,34 @@ function mergeGames(gameLists) {
           existing.seats[index].playerId = seat.playerId;
           existing.seats[index].pointChange = seat.pointChange;
           existing.seats[index].pageRow = seat.pageRow;
+          existing.seats[index].rateChange = seat.rateChange;
+          existing.seats[index].rateAfter = seat.rateAfter;
         }
       });
     }
   }
   return [...merged.values()].sort((first, second) => second.date.localeCompare(first.date));
+}
+function semesterOrder(semester) {
+  const term = { sp: 0, su: 1, fa: 2 }[semester.slice(0, 2)] ?? 0;
+  return Number(semester.slice(2)) * 3 + term;
+}
+function fillRatesAfter(data, laterGames) {
+  for (const player of data.players) {
+    const mine = (games) => games.flatMap((game) => game.seats.filter((seat) => seat.playerId === player.id));
+    const later = mine(laterGames);
+    let running = player.rate ?? null;
+    for (const seat of later) {
+      if (running === null || seat.rateChange == null) running = null;
+      else running -= seat.rateChange;
+    }
+    const seats = mine(data.games).sort((first, second) => (first.pageRow ?? 0) - (second.pageRow ?? 0));
+    for (const seat of seats) {
+      seat.rateAfter = running === null ? null : Math.round(running * 100) / 100;
+      if (running !== null && seat.rateChange != null) running -= seat.rateChange;
+      else running = null;
+    }
+  }
 }
 
 // scripts/importClub.ts
@@ -204,6 +236,13 @@ ${semester}: reading the ranking page...`);
     players,
     games: mergeGames(gameLists)
   };
+  const laterGames = [];
+  for (const file of await readdir(OUTPUT_DIRECTORY).catch(() => [])) {
+    const other = file.replace(/\.json$/, "");
+    if (!/^(fa|sp|su)\d\d$/.test(other) || semesterOrder(other) <= semesterOrder(semester)) continue;
+    laterGames.push(...JSON.parse(await readFile(`${OUTPUT_DIRECTORY}/${file}`, "utf8")).games);
+  }
+  fillRatesAfter(data, laterGames);
   const problems = checkAgainstSite(data);
   await mkdir(OUTPUT_DIRECTORY, { recursive: true });
   await writeFile(`${OUTPUT_DIRECTORY}/${semester}.json`, JSON.stringify(data));
@@ -216,10 +255,13 @@ ${semester}: reading the ranking page...`);
   }
 }
 var semesters = process.argv.slice(2);
-for (const semester of semesters.length > 0 ? semesters : ["fa26"]) {
+var chosen = semesters.length > 0 ? semesters : ["fa26"];
+for (const semester of chosen) {
   if (!/^(fa|sp|su)\d\d$/.test(semester)) {
     console.error(`"${semester}" doesn't look like a semester (e.g. fa26, sp26, su26).`);
     process.exit(1);
   }
+}
+for (const semester of [...chosen].sort((first, second) => semesterOrder(second) - semesterOrder(first))) {
   await importSemester(semester);
 }
